@@ -1,0 +1,21 @@
+# Rust build output
+/target
+
+# Point cloud data files (never commit user data)
+*.pcd
+*.ply
+*.xyz
+*.las
+*.laz
+*.bin
+
+# Exported selections / local settings
+selected*.xyz
+settings.toml
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

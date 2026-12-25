@@ -1,0 +1,60 @@
+name: Release
+
+# Push a version tag (e.g. v0.5.0) to build Windows + Linux binaries
+# and publish them to the GitHub Release for that tag.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: pointcloud-viewer-windows-x86_64.exe
+            binary: target/release/pointcloud-viewer.exe
+          - os: ubuntu-latest
+            artifact: pointcloud-viewer-linux-x86_64
+            binary: target/release/pointcloud-viewer
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system libraries (Linux only)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Windows: MSVC target; build.rs finds rc.exe from the Windows SDK
+      # preinstalled on the runner and embeds the app icon. If rc.exe is
+      # missing the build still succeeds (icon skipped, warning printed).
+      - name: Build
+        run: cargo build --release
+      - name: Stage artifact
+        shell: bash
+        run: cp "${{ matrix.binary }}" "${{ matrix.artifact }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            pointcloud-viewer-windows-x86_64.exe
+            pointcloud-viewer-linux-x86_64
+          generate_release_notes: true
