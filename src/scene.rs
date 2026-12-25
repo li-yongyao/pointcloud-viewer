@@ -12,7 +12,14 @@ pub struct CloudEntry {
     pub id: u64,
     pub cloud: PointCloud,
     pub visible: bool,
+    /// Cached centroid for the info panel (recomputed on add/crop so
+    /// the UI does not rescan a large cloud every frame).
+    pub centroid: [f64; 3],
 }
+
+/// Snapshot for undoing one crop: (entry id, cloud before the crop)
+/// for every entry the crop changed.
+pub type CropUndo = Vec<(u64, PointCloud)>;
 
 #[derive(Default)]
 pub struct CloudSet {
@@ -29,12 +36,49 @@ impl CloudSet {
     pub fn add(&mut self, cloud: PointCloud) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        let centroid = cloud.centroid();
         self.entries.push(CloudEntry {
             id,
             cloud,
             visible: true,
+            centroid,
         });
         id
+    }
+
+    /// Crop every visible cloud against the 3D box: `keep_inside`
+    /// keeps only box points, otherwise box points are deleted.
+    /// Hidden files are untouched. Returns (undo snapshot, number of
+    /// points removed). In-memory only; source files are not modified.
+    pub fn crop_visible(&mut self, b: &Box3, keep_inside: bool) -> (CropUndo, usize) {
+        let mut undo = Vec::new();
+        let mut removed = 0usize;
+        for e in self.entries.iter_mut().filter(|e| e.visible) {
+            let before = e.cloud.len();
+            let cropped = e
+                .cloud
+                .filtered(|_, p| b.contains(p) == keep_inside);
+            if cropped.len() != before {
+                removed += before - cropped.len();
+                undo.push((e.id, std::mem::replace(&mut e.cloud, cropped)));
+                e.centroid = e.cloud.centroid();
+            }
+        }
+        (undo, removed)
+    }
+
+    /// Restore clouds saved by [`Self::crop_visible`]. Entries removed
+    /// since the crop are skipped. Returns restored entry ids.
+    pub fn undo_crop(&mut self, undo: CropUndo) -> Vec<u64> {
+        let mut restored = Vec::new();
+        for (id, cloud) in undo {
+            if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+                e.centroid = cloud.centroid();
+                e.cloud = cloud;
+                restored.push(id);
+            }
+        }
+        restored
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
@@ -232,5 +276,39 @@ mod tests {
         assert!(s
             .pick(&mvp, (0.0, 0.0), (800.0, 600.0), (400.0, 300.0), 12.0)
             .is_none());
+    }
+
+    #[test]
+    fn crop_visible_and_undo() {
+        let mut s = CloudSet::new();
+        let mut a_cloud = cloud("a", vec![[0.0, 0.0, 0.0], [5.0, 5.0, 5.0], [6.0, 0.0, 0.0]]);
+        a_cloud.intensity = Some(vec![1.0, 2.0, 3.0]);
+        a_cloud.colors = Some(vec![[1, 0, 0], [0, 1, 0], [0, 0, 1]]);
+        let a = s.add(a_cloud);
+        let b = s.add(cloud("b", vec![[0.5, 0.5, 0.5], [9.0, 9.0, 9.0]]));
+        let bx = Box3 {
+            center: [0.0, 0.0, 0.0],
+            size: [2.0, 2.0, 2.0],
+        };
+        // Delete box points: a loses 1, b loses 1.
+        let (undo, removed) = s.crop_visible(&bx, false);
+        assert_eq!(removed, 2);
+        assert_eq!(s.get(a).unwrap().cloud.len(), 2);
+        assert_eq!(s.get(b).unwrap().cloud.len(), 1);
+        // Attributes stay in step with positions.
+        assert_eq!(s.get(a).unwrap().cloud.intensity.as_ref().unwrap(), &vec![2.0, 3.0]);
+        // Undo restores both.
+        let restored = s.undo_crop(undo);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(s.get(a).unwrap().cloud.len(), 3);
+        assert_eq!(s.get(b).unwrap().cloud.len(), 2);
+        // Keep only box points; hidden file untouched.
+        s.entries.iter_mut().find(|e| e.id == b).unwrap().visible = false;
+        let (_undo, removed) = s.crop_visible(&bx, true);
+        assert_eq!(removed, 2);
+        assert_eq!(s.get(a).unwrap().cloud.positions, vec![[0.0, 0.0, 0.0]]);
+        assert_eq!(s.get(b).unwrap().cloud.len(), 2);
+        // Centroid cache follows the crop.
+        assert_eq!(s.get(a).unwrap().centroid, [0.0, 0.0, 0.0]);
     }
 }

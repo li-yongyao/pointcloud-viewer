@@ -1,5 +1,6 @@
 //! Point cloud file loading: PLY (ascii / binary), PCD (ascii / binary /
-//! binary_compressed with LZF), XYZ/TXT. Pure std, cross-platform paths.
+//! binary_compressed with LZF), XYZ/TXT, LAS/LAZ (via the pure-Rust
+//! `las` crate). Also writes binary PCD for box-selection export.
 
 use crate::cloud::PointCloud;
 use std::path::Path;
@@ -19,17 +20,25 @@ pub fn load_file(path: &Path) -> Result<PointCloud, String> {
         "ply" => parse_ply(&bytes)?,
         "pcd" => parse_pcd(&bytes)?,
         "xyz" | "txt" | "csv" => parse_xyz(&bytes)?,
+        "las" | "laz" => parse_las(&bytes)?,
         _ => {
             // Sniff by magic when the extension is unknown.
             if bytes.starts_with(b"ply") {
                 parse_ply(&bytes)?
             } else if bytes.starts_with(b"# .PCD") || bytes.starts_with(b"VERSION") {
                 parse_pcd(&bytes)?
+            } else if bytes.starts_with(b"LASF") {
+                parse_las(&bytes)?
             } else {
-                return Err(format!("不支持的文件格式: .{ext}（支持 PLY / PCD / XYZ / TXT）"));
+                return Err(format!(
+                    "不支持的文件格式: .{ext}（支持 PLY / PCD / XYZ / TXT / LAS / LAZ）"
+                ));
             }
         }
     };
+    if cloud.format.is_empty() {
+        cloud.format = ext.to_ascii_uppercase();
+    }
     cloud.name = name;
     if cloud.is_empty() {
         return Err("文件中没有解析到点".to_owned());
@@ -87,6 +96,8 @@ pub fn parse_xyz(bytes: &[u8]) -> Result<PointCloud, String> {
         colors: if has_color { Some(colors) } else { None },
         intensity: if has_intensity { Some(intensity) } else { None },
         name: String::new(),
+        format: String::new(),
+        origin_offset: [0.0; 3],
     })
 }
 
@@ -314,6 +325,8 @@ pub fn parse_ply(bytes: &[u8]) -> Result<PointCloud, String> {
         colors: if has_color { Some(colors) } else { None },
         intensity: if ii.is_some() { Some(intensity) } else { None },
         name: String::new(),
+        format: String::new(),
+        origin_offset: [0.0; 3],
     })
 }
 
@@ -504,6 +517,8 @@ pub fn parse_pcd(bytes: &[u8]) -> Result<PointCloud, String> {
         colors: if frgb.is_some() { Some(colors) } else { None },
         intensity: if fint.is_some() { Some(intensity) } else { None },
         name: String::new(),
+        format: String::new(),
+        origin_offset: [0.0; 3],
     })
 }
 
@@ -551,6 +566,128 @@ pub fn lzf_decompress(input: &[u8], expected_len: usize) -> Option<Vec<u8>> {
         return None;
     }
     Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// LAS / LAZ via the `las` crate (LAZ decompression is the `laz` feature).
+// Point x/y/z from the crate already include header scale + offset.
+// Georeferenced files (UTM etc.) have coordinates around 1e5..1e6 m,
+// where f32 spacing reaches centimeters-to-decimeters; those clouds are
+// recentered on their bbox center and the subtracted offset is kept in
+// `origin_offset` so exports can restore original coordinates.
+// ---------------------------------------------------------------------------
+pub fn parse_las(bytes: &[u8]) -> Result<PointCloud, String> {
+    let mut reader = las::Reader::new(std::io::Cursor::new(bytes.to_vec()))
+        .map_err(|e| format!("LAS: {e}"))?;
+    let has_color = reader.header().point_format().has_color;
+    let data = reader.read_all().map_err(|e| format!("LAS: {e}"))?;
+    let mut raw: Vec<[f64; 3]> = Vec::new();
+    let mut colors: Vec<[u8; 3]> = Vec::new();
+    let mut intensity: Vec<f32> = Vec::new();
+    for point in data.points() {
+        let p = point.map_err(|e| format!("LAS: {e}"))?;
+        raw.push([p.x, p.y, p.z]);
+        intensity.push(p.intensity as f32);
+        if has_color {
+            let c = p.color.unwrap_or_default();
+            // LAS color channels are 16-bit; keep the high byte.
+            colors.push([(c.red >> 8) as u8, (c.green >> 8) as u8, (c.blue >> 8) as u8]);
+        }
+    }
+    if raw.is_empty() {
+        return Err("LAS: 文件中没有点".into());
+    }
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for p in &raw {
+        for i in 0..3 {
+            min[i] = min[i].min(p[i]);
+            max[i] = max[i].max(p[i]);
+        }
+    }
+    let center = [
+        (min[0] + max[0]) * 0.5,
+        (min[1] + max[1]) * 0.5,
+        (min[2] + max[2]) * 0.5,
+    ];
+    // Recenter only when coordinates are far from the origin (>10 km),
+    // so ordinary local LAS files keep their exact coordinates.
+    let offset = if center.iter().any(|v| v.abs() > 10_000.0) {
+        center
+    } else {
+        [0.0; 3]
+    };
+    let positions = raw
+        .iter()
+        .map(|p| {
+            [
+                (p[0] - offset[0]) as f32,
+                (p[1] - offset[1]) as f32,
+                (p[2] - offset[2]) as f32,
+            ]
+        })
+        .collect();
+    Ok(PointCloud {
+        positions,
+        colors: if has_color { Some(colors) } else { None },
+        intensity: Some(intensity),
+        name: String::new(),
+        format: String::new(), // filled from the extension by load_file
+        origin_offset: offset,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Binary PCD writer (box-selection export). Positions are f64 so a
+// recentered LAS cloud can be exported in original coordinates.
+// ---------------------------------------------------------------------------
+pub fn pcd_binary_bytes(
+    positions: &[[f64; 3]],
+    intensity: Option<&[f32]>,
+    colors: Option<&[[u8; 3]]>,
+) -> Vec<u8> {
+    let n = positions.len();
+    let mut fields = vec!["x", "y", "z"];
+    if intensity.is_some() {
+        fields.push("intensity");
+    }
+    if colors.is_some() {
+        fields.push("rgb");
+    }
+    let nf = fields.len();
+    let header = format!(
+        "# .PCD v0.7 - Point Cloud Data file format\n\
+         VERSION 0.7\n\
+         FIELDS {}\n\
+         SIZE {}\n\
+         TYPE {}\n\
+         COUNT {}\n\
+         WIDTH {n}\n\
+         HEIGHT 1\n\
+         VIEWPOINT 0 0 0 1 0 0 0\n\
+         POINTS {n}\n\
+         DATA binary\n",
+        fields.join(" "),
+        vec!["4"; nf].join(" "),
+        vec!["F"; nf].join(" "),
+        vec!["1"; nf].join(" "),
+    );
+    let mut out = header.into_bytes();
+    out.reserve(n * nf * 4);
+    for i in 0..n {
+        for v in positions[i] {
+            out.extend_from_slice(&(v as f32).to_le_bytes());
+        }
+        if let Some(inten) = intensity {
+            out.extend_from_slice(&inten[i].to_le_bytes());
+        }
+        if let Some(cols) = colors {
+            let c = cols[i];
+            let bits: u32 = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32;
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+    }
+    out
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -654,5 +791,89 @@ mod tests {
         data.extend_from_slice(&comp);
         let c = parse_pcd(&data).unwrap();
         assert_eq!(c.positions, vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+    }
+
+    fn write_test_las(points: &[(f64, f64, f64, u16)], with_color: bool) -> Vec<u8> {
+        let mut builder = las::Builder::from(las::Version::new(1, 2));
+        builder.point_format.has_color = with_color;
+        // Millimeter scale so test coordinates round-trip exactly;
+        // header offset near the first point, as real georeferenced
+        // LAS files carry (raw i32 cannot hold 3e6 m at mm scale).
+        let offsets = [points[0].0, points[0].1, points[0].2];
+        for (t, off) in [
+            (&mut builder.transforms.x, offsets[0]),
+            (&mut builder.transforms.y, offsets[1]),
+            (&mut builder.transforms.z, offsets[2]),
+        ] {
+            t.scale = 0.001;
+            t.offset = off;
+        }
+        let header = builder.into_header().unwrap();
+        let mut writer =
+            las::Writer::new(std::io::Cursor::new(Vec::new()), header).unwrap();
+        for &(x, y, z, inten) in points {
+            let mut p = las::Point {
+                x,
+                y,
+                z,
+                intensity: inten,
+                ..Default::default()
+            };
+            if with_color {
+                p.color = Some(las::Color {
+                    red: 0xFF00,
+                    green: 0x8000,
+                    blue: 0x0000,
+                });
+            }
+            writer.write_point(p).unwrap();
+        }
+        writer.into_inner().unwrap().into_inner()
+    }
+
+    #[test]
+    fn las_roundtrip_local_coords() {
+        let bytes = write_test_las(
+            &[(1.0, 2.0, 3.0, 100), (4.5, -2.0, 0.25, 200)],
+            true,
+        );
+        let c = parse_las(&bytes).unwrap();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.positions[0], [1.0, 2.0, 3.0]);
+        assert_eq!(c.positions[1], [4.5, -2.0, 0.25]);
+        assert_eq!(c.intensity.unwrap(), vec![100.0, 200.0]);
+        assert_eq!(c.colors.unwrap()[0], [255, 128, 0]);
+        assert_eq!(c.origin_offset, [0.0; 3]);
+    }
+
+    #[test]
+    fn las_georeferenced_is_recentered() {
+        // UTM-like coordinates: must be recentered, offset remembered.
+        let bytes = write_test_las(
+            &[(500_000.0, 3_000_000.0, 10.0, 1), (500_010.0, 3_000_020.0, 12.0, 2)],
+            false,
+        );
+        let c = parse_las(&bytes).unwrap();
+        assert_eq!(c.origin_offset, [500_005.0, 3_000_010.0, 11.0]);
+        assert_eq!(c.positions[0], [-5.0, -10.0, -1.0]);
+        assert_eq!(c.positions[1], [5.0, 10.0, 1.0]);
+        assert!(c.colors.is_none());
+    }
+
+    #[test]
+    fn pcd_binary_write_read_roundtrip() {
+        let pos = vec![[1.0, 2.0, 3.0], [-4.5, 5.25, 6.0]];
+        let inten = vec![0.5f32, 0.9];
+        let cols = vec![[255u8, 0, 128], [0, 255, 0]];
+        let bytes = pcd_binary_bytes(&pos, Some(&inten), Some(&cols));
+        let c = parse_pcd(&bytes).unwrap();
+        assert_eq!(c.positions, vec![[1.0, 2.0, 3.0], [-4.5, 5.25, 6.0]]);
+        assert_eq!(c.intensity.unwrap(), inten);
+        assert_eq!(c.colors.unwrap(), cols);
+        // XYZ-only variant.
+        let bytes = pcd_binary_bytes(&pos, None, None);
+        let c = parse_pcd(&bytes).unwrap();
+        assert_eq!(c.len(), 2);
+        assert!(c.intensity.is_none() && c.colors.is_none());
     }
 }

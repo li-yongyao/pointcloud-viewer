@@ -9,6 +9,12 @@ pub struct PointCloud {
     pub intensity: Option<Vec<f32>>,
     /// Display name (usually the file name).
     pub name: String,
+    /// Source format label ("PCD" / "PLY" / "XYZ" / "LAS" / "LAZ" / "演示").
+    pub format: String,
+    /// Offset subtracted from the original coordinates at load time
+    /// (large-coordinate LAS files are recentered for f32 precision).
+    /// Add it back to recover original coordinates; zero normally.
+    pub origin_offset: [f64; 3],
 }
 
 impl PointCloud {
@@ -47,6 +53,52 @@ impl PointCloud {
             (min[1] + max[1]) * 0.5,
             (min[2] + max[2]) * 0.5,
         ]
+    }
+
+    /// Mean of all finite points (f64 accumulation), zeros when empty.
+    pub fn centroid(&self) -> [f64; 3] {
+        let mut sum = [0.0f64; 3];
+        let mut n = 0u64;
+        for p in &self.positions {
+            if p.iter().all(|v| v.is_finite()) {
+                for i in 0..3 {
+                    sum[i] += p[i] as f64;
+                }
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return [0.0; 3];
+        }
+        [sum[0] / n as f64, sum[1] / n as f64, sum[2] / n as f64]
+    }
+
+    /// New cloud keeping only points where `keep(index, position)` is
+    /// true; colors/intensity are filtered in step. Name, format and
+    /// origin offset carry over.
+    pub fn filtered(&self, keep: impl Fn(usize, [f32; 3]) -> bool) -> PointCloud {
+        let mut positions = Vec::new();
+        let mut colors: Option<Vec<[u8; 3]>> = self.colors.as_ref().map(|_| Vec::new());
+        let mut intensity: Option<Vec<f32>> = self.intensity.as_ref().map(|_| Vec::new());
+        for (i, p) in self.positions.iter().enumerate() {
+            if keep(i, *p) {
+                positions.push(*p);
+                if let (Some(dst), Some(src)) = (&mut colors, &self.colors) {
+                    dst.push(src[i]);
+                }
+                if let (Some(dst), Some(src)) = (&mut intensity, &self.intensity) {
+                    dst.push(src[i]);
+                }
+            }
+        }
+        PointCloud {
+            positions,
+            colors,
+            intensity,
+            name: self.name.clone(),
+            format: self.format.clone(),
+            origin_offset: self.origin_offset,
+        }
     }
 
     /// Half of the bounding-box diagonal; used to frame the cloud.
@@ -229,6 +281,8 @@ pub fn demo_cloud() -> PointCloud {
         colors: Some(colors),
         intensity: Some(intensity),
         name: "演示点云 (demo)".to_owned(),
+        format: "演示".to_owned(),
+        origin_offset: [0.0; 3],
     }
 }
 

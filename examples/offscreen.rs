@@ -56,6 +56,8 @@ fn main() {
                 .map(|c| c.iter().step_by(3).copied().collect()),
             intensity: None,
             name: "demo-shifted".to_owned(),
+            format: "演示".to_owned(),
+            origin_offset: [0.0; 3],
         };
         scene.add(demo);
         scene.add(shifted);

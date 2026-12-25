@@ -8,16 +8,16 @@
 //! (drag files in to start); `--demo` loads the built-in demo cloud.
 //! Runs on Windows and Linux.
 
-use pointcloud_viewer::camera::OrbitCamera;
+use pointcloud_viewer::camera::{OrbitCamera, ViewPreset};
 use pointcloud_viewer::cloud::{compute_colors_ranged, demo_cloud, ColorMode, PointCloud};
-use pointcloud_viewer::loader::load_file;
+use pointcloud_viewer::loader::{load_file, pcd_binary_bytes};
 use pointcloud_viewer::overlay::{
     axes_labels, axes_lines, box_faces, box_handle_geometry, box_handles, box_lines, LineVertex,
 };
 use pointcloud_viewer::render::{
     CloudDraw, LineCallback, LineRenderer, PointCallback, PointRenderer, Uniforms,
 };
-use pointcloud_viewer::scene::CloudSet;
+use pointcloud_viewer::scene::{CloudSet, CropUndo};
 use pointcloud_viewer::selection::{
     box_select, dist, pick_handle, polyline_lengths, screen_drag_axis_delta, wheel_box_factor,
     Box3,
@@ -78,6 +78,11 @@ struct App {
     /// Left info panel visible (toggle: edge arrow button or H key).
     show_side_panel: bool,
     measure_points: Vec<[f32; 3]>,
+    /// File shown in the info panel (click a file name); falls back to
+    /// the first entry.
+    info_id: Option<u64>,
+    /// Snapshot to undo the last crop (Ctrl+Z); one level only.
+    undo_crop: Option<CropUndo>,
     export_path: String,
     status: String,
     /// Persistent settings; UI controls write through to this and the
@@ -124,6 +129,8 @@ impl App {
             },
             show_side_panel: !saved.hide_side_panel_default,
             measure_points: Vec::new(),
+            info_id: None,
+            undo_crop: None,
             export_path: "selected.xyz".to_owned(),
             status: String::new(),
             settings: saved,
@@ -140,7 +147,7 @@ impl App {
         if app.scene.is_empty() {
             // Empty scene by default (v3): axes only, prompt to drop files.
             app.frame_visible();
-            app.status = "拖入 pcd/ply/xyz 文件开始".to_owned();
+            app.status = "拖入 pcd/ply/xyz/las/laz 文件开始".to_owned();
         }
         app
     }
@@ -184,6 +191,12 @@ impl App {
             self.demo_id = None;
         }
         self.selection.retain(|(fid, _)| *fid != id);
+        if let Some(undo) = &mut self.undo_crop {
+            undo.retain(|(fid, _)| *fid != id);
+        }
+        if self.info_id == Some(id) {
+            self.info_id = None;
+        }
         self.refresh_all_colors();
         if self.mode == Mode::BoxSelect && self.select_kind == SelectKind::Box3d {
             self.recompute_box_selection();
@@ -285,6 +298,66 @@ impl App {
         }
     }
 
+    /// Re-upload an entry's positions to the GPU after a crop/undo
+    /// changed them (colors are refreshed separately).
+    fn refresh_entry_positions(&mut self, id: u64) {
+        let Some(entry) = self.scene.get(id) else {
+            return;
+        };
+        let positions = Arc::new(entry.cloud.positions.clone());
+        let version = self.next_version();
+        if let Some(g) = self.gpu.get_mut(&id) {
+            g.positions = positions;
+            g.pos_version = version;
+        }
+    }
+
+    /// Delete box points from / keep only box points in every visible
+    /// file. In-memory only; Ctrl+Z undoes the last crop.
+    fn crop(&mut self, keep_inside: bool) {
+        let Some(b) = self.box3 else {
+            self.status = "先进入三维框选生成盒子".to_owned();
+            return;
+        };
+        let (undo, removed) = self.scene.crop_visible(&b, keep_inside);
+        if removed == 0 {
+            self.status = if keep_inside {
+                "盒外没有点，无需裁剪".to_owned()
+            } else {
+                "盒内没有点，无需删除".to_owned()
+            };
+            return;
+        }
+        let ids: Vec<u64> = undo.iter().map(|(id, _)| *id).collect();
+        self.undo_crop = Some(undo);
+        for id in ids {
+            self.refresh_entry_positions(id);
+        }
+        self.recompute_box_selection();
+        self.refresh_all_colors();
+        self.status = format!(
+            "{} {removed} 点（仅内存，未改原文件；Ctrl+Z 撤销）",
+            if keep_inside { "已裁剪掉盒外" } else { "已删除盒内" }
+        );
+    }
+
+    fn undo_last_crop(&mut self) {
+        let Some(undo) = self.undo_crop.take() else {
+            return;
+        };
+        let restored = self.scene.undo_crop(undo);
+        for id in &restored {
+            self.refresh_entry_positions(*id);
+        }
+        if self.mode == Mode::BoxSelect && self.select_kind == SelectKind::Box3d {
+            self.recompute_box_selection();
+        } else {
+            self.selection.clear();
+        }
+        self.refresh_all_colors();
+        self.status = "已撤销上一次裁剪".to_owned();
+    }
+
     fn export_selection(&mut self) {
         if self.selection.is_empty() {
             self.status = "没有选中点可导出".to_owned();
@@ -295,7 +368,15 @@ impl App {
         for (fid, idx) in &self.selection {
             if let Some(entry) = self.scene.get(*fid) {
                 if let Some(p) = entry.cloud.positions.get(*idx) {
-                    text.push_str(&format!("{} {} {}\n", p[0], p[1], p[2]));
+                    // Restore original coordinates for recentered
+                    // (georeferenced LAS) clouds.
+                    let o = entry.cloud.origin_offset;
+                    text.push_str(&format!(
+                        "{} {} {}\n",
+                        p[0] as f64 + o[0],
+                        p[1] as f64 + o[1],
+                        p[2] as f64 + o[2]
+                    ));
                     count += 1;
                 }
             }
@@ -303,6 +384,84 @@ impl App {
         match std::fs::write(&self.export_path, text) {
             Ok(()) => {
                 self.status = format!("已导出 {count} 个选中点到 {}", self.export_path);
+            }
+            Err(e) => {
+                self.status = format!("导出失败: {e}");
+            }
+        }
+    }
+
+    /// Export the current selection merged into one binary PCD
+    /// (XYZ + intensity/RGB when any selected file carries them;
+    /// files lacking a field contribute zeros). Path is the export
+    /// path with its extension replaced by .pcd.
+    fn export_selection_pcd(&mut self) {
+        if self.selection.is_empty() {
+            self.status = "没有选中点可导出".to_owned();
+            return;
+        }
+        let any_intensity = self.selection.iter().any(|(fid, _)| {
+            self.scene
+                .get(*fid)
+                .map(|e| e.cloud.intensity.is_some())
+                .unwrap_or(false)
+        });
+        let any_color = self.selection.iter().any(|(fid, _)| {
+            self.scene
+                .get(*fid)
+                .map(|e| e.cloud.colors.is_some())
+                .unwrap_or(false)
+        });
+        let mut positions: Vec<[f64; 3]> = Vec::with_capacity(self.selection.len());
+        let mut intensity: Vec<f32> = Vec::new();
+        let mut colors: Vec<[u8; 3]> = Vec::new();
+        for (fid, idx) in &self.selection {
+            if let Some(entry) = self.scene.get(*fid) {
+                if let Some(p) = entry.cloud.positions.get(*idx) {
+                    let o = entry.cloud.origin_offset;
+                    positions.push([
+                        p[0] as f64 + o[0],
+                        p[1] as f64 + o[1],
+                        p[2] as f64 + o[2],
+                    ]);
+                    if any_intensity {
+                        intensity.push(
+                            entry
+                                .cloud
+                                .intensity
+                                .as_ref()
+                                .and_then(|v| v.get(*idx))
+                                .copied()
+                                .unwrap_or(0.0),
+                        );
+                    }
+                    if any_color {
+                        colors.push(
+                            entry
+                                .cloud
+                                .colors
+                                .as_ref()
+                                .and_then(|v| v.get(*idx))
+                                .copied()
+                                .unwrap_or([0, 0, 0]),
+                        );
+                    }
+                }
+            }
+        }
+        let path = PathBuf::from(&self.export_path).with_extension("pcd");
+        let bytes = pcd_binary_bytes(
+            &positions,
+            any_intensity.then_some(intensity.as_slice()),
+            any_color.then_some(colors.as_slice()),
+        );
+        match std::fs::write(&path, bytes) {
+            Ok(()) => {
+                self.status = format!(
+                    "已导出 {} 个选中点到 {}",
+                    positions.len(),
+                    path.display()
+                );
             }
             Err(e) => {
                 self.status = format!("导出失败: {e}");
@@ -384,6 +543,20 @@ impl eframe::App for App {
             }
             if ctx.input(|i| i.key_pressed(egui::Key::Num3)) {
                 self.set_mode(Mode::Measure);
+            }
+            // 4/5/6: top / front / side view presets.
+            if ctx.input(|i| i.key_pressed(egui::Key::Num4)) {
+                self.camera.set_view(ViewPreset::Top);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Num5)) {
+                self.camera.set_view(ViewPreset::Front);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Num6)) {
+                self.camera.set_view(ViewPreset::Side);
+            }
+            // Ctrl+Z undoes the last crop.
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
+                self.undo_last_crop();
             }
         }
         self.flush_settings(ctx);
@@ -507,10 +680,12 @@ impl App {
         }
     }
 
-    /// Bottom-left floating buttons: reset view + axes toggle.
+    /// Bottom-left floating buttons: reset view, top/front/side view
+    /// presets (keys 4/5/6), axes toggle.
     fn view_buttons(&mut self, ctx: &egui::Context, viewport_left: f32, screen: egui::Rect) {
         let mut reset = false;
         let mut axes_clicked = false;
+        let mut preset: Option<ViewPreset> = None;
         egui::Area::new(egui::Id::unique("view_buttons"))
             .fixed_pos(egui::pos2(viewport_left + 10.0, screen.bottom() - 48.0))
             .order(egui::Order::Foreground)
@@ -520,6 +695,15 @@ impl App {
                         if float_toggle(ui, false, "重置视角") {
                             reset = true;
                         }
+                        for (p, label) in [
+                            (ViewPreset::Top, "顶视"),
+                            (ViewPreset::Front, "前视"),
+                            (ViewPreset::Side, "侧视"),
+                        ] {
+                            if float_toggle(ui, false, label) {
+                                preset = Some(p);
+                            }
+                        }
                         if float_toggle(ui, self.show_axes, "坐标轴") {
                             axes_clicked = true;
                         }
@@ -528,6 +712,9 @@ impl App {
             });
         if reset {
             self.frame_visible();
+        }
+        if let Some(p) = preset {
+            self.camera.set_view(p);
         }
         if axes_clicked {
             self.show_axes = !self.show_axes;
@@ -586,6 +773,8 @@ impl App {
                     self.gpu.remove(&id);
                 }
                 self.demo_id = None;
+                self.info_id = None;
+                self.undo_crop = None;
                 self.selection.clear();
                 self.measure_points.clear();
                 self.box3 = None;
@@ -599,20 +788,31 @@ impl App {
         });
         let mut toggle: Option<(u64, bool)> = None;
         let mut remove: Option<u64> = None;
+        let mut pick_info: Option<u64> = None;
         for entry in &self.scene.entries {
             ui.horizontal(|ui| {
                 let mut vis = entry.visible;
                 if ui.checkbox(&mut vis, "").changed() {
                     toggle = Some((entry.id, vis));
                 }
-                ui.label(format!("{}（{} 点）", entry.cloud.name, entry.cloud.len()));
+                // Clicking the name shows this file in the info panel.
+                let label = format!("{}（{} 点）", entry.cloud.name, entry.cloud.len());
+                if ui
+                    .selectable_label(self.info_id == Some(entry.id), label)
+                    .clicked()
+                {
+                    pick_info = Some(entry.id);
+                }
                 if ui.small_button("✕").clicked() {
                     remove = Some(entry.id);
                 }
             });
         }
+        if let Some(id) = pick_info {
+            self.info_id = Some(id);
+        }
         if self.scene.is_empty() {
-            ui.label("（无文件，拖入 pcd/ply/xyz 文件开始）");
+            ui.label("（无文件，拖入 pcd/ply/xyz/las/laz 文件开始）");
         }
         if let Some((id, vis)) = toggle {
             if let Some(e) = self.scene.entries.iter_mut().find(|e| e.id == id) {
@@ -625,6 +825,43 @@ impl App {
         }
         if let Some(id) = remove {
             self.remove_entry(id);
+        }
+        // --- info panel: clicked file, else the first entry ---
+        if let Some(entry) = self
+            .info_id
+            .and_then(|id| self.scene.get(id))
+            .or_else(|| self.scene.entries.first())
+        {
+            let cloud = &entry.cloud;
+            let (min, max) = cloud.bbox();
+            ui.label(format!("信息: {}", cloud.name));
+            ui.label(format!(
+                "格式 {} · {} 点 · 字段: XYZ{}{}",
+                if cloud.format.is_empty() { "?" } else { &cloud.format },
+                cloud.len(),
+                if cloud.colors.is_some() { " + RGB" } else { "" },
+                if cloud.intensity.is_some() {
+                    " + intensity"
+                } else {
+                    ""
+                }
+            ));
+            ui.label(format!(
+                "尺寸: {:.2} x {:.2} x {:.2} m",
+                max[0] - min[0],
+                max[1] - min[1],
+                max[2] - min[2]
+            ));
+            ui.label(format!(
+                "质心: ({:.2}, {:.2}, {:.2})",
+                entry.centroid[0], entry.centroid[1], entry.centroid[2]
+            ));
+            if cloud.origin_offset != [0.0; 3] {
+                ui.label(format!(
+                    "坐标已平移显示，原始偏移: ({:.1}, {:.1}, {:.1})，导出时自动还原",
+                    cloud.origin_offset[0], cloud.origin_offset[1], cloud.origin_offset[2]
+                ));
+            }
         }
         ui.label(format!(
             "可见点数: {}",
@@ -688,6 +925,9 @@ impl App {
         ui.horizontal(|ui| {
             if ui.button("导出选中点 XYZ").clicked() {
                 self.export_selection();
+            }
+            if ui.button("导出选中点 PCD").clicked() {
+                self.export_selection_pcd();
             }
             if ui.button("清除选择").clicked() {
                 self.selection.clear();
@@ -781,7 +1021,7 @@ impl App {
             });
         ui.separator();
         ui.label(
-            "操作:\n· 左上角悬浮条切模式（或按 1/2/3）: 浏览 / 框选 / 测距\n· 左下角: 重置视角、坐标轴开关\n· 左键拖: 旋转\n· 右键/中键拖: 平移\n· 滚轮: 缩放视角\n· 三维框选: 拖盒子六个面上的小球直接调整长/宽/高（只动该面）; Shift+左键拖移动盒子; Ctrl+滚轮缩放盒子; 方向键/PgUp/PgDn 微调\n· 矩形框选: 左键拖矩形\n· 测距: 左键点选, 右键单击清除，底部中间显示总长\n· 拖多个文件到窗口追加打开，勾选控制显示/重叠\n· 信息栏右边缘中间的箭头（或按 H）: 隐藏/恢复左侧信息栏",
+            "操作:\n· 左上角悬浮条切模式（或按 1/2/3）: 浏览 / 框选 / 测距\n· 左下角: 重置视角、顶视/前视/侧视（或按 4/5/6）、坐标轴开关\n· 左键拖: 旋转\n· 右键/中键拖: 平移\n· 滚轮: 缩放视角\n· 三维框选: 拖盒子六个面上的小球直接调整长/宽/高（只动该面）; Shift+左键拖移动盒子; Ctrl+滚轮缩放盒子; 方向键/PgUp/PgDn 微调; 侧栏可删除盒内点/只保留盒内点（Ctrl+Z 撤销）、导出选中点 XYZ/PCD\n· 矩形框选: 左键拖矩形\n· 测距: 左键点选, 右键单击清除，底部中间显示总长\n· 拖多个文件到窗口追加打开（pcd/ply/xyz/las/laz），勾选控制显示/重叠，点文件名看信息\n· 信息栏右边缘中间的箭头（或按 H）: 隐藏/恢复左侧信息栏",
         );
         if !self.status.is_empty() {
             ui.separator();
@@ -868,6 +1108,21 @@ impl App {
             if ui.button("盒子=整个包围盒").clicked() {
                 b = Box3::from_bbox(bmin, bmax);
                 changed = true;
+            }
+        });
+        // Crop operations act on every visible file (in memory only).
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("删除盒内点").clicked() {
+                self.crop(false);
+            }
+            if ui.button("只保留盒内点").clicked() {
+                self.crop(true);
+            }
+            if ui
+                .add_enabled(self.undo_crop.is_some(), egui::Button::new("撤销裁剪"))
+                .clicked()
+            {
+                self.undo_last_crop();
             }
         });
         if changed {
@@ -1300,7 +1555,7 @@ impl App {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "拖入 pcd/ply/xyz 文件开始",
+                "拖入 pcd/ply/xyz/las/laz 文件开始",
                 egui::FontId::proportional(22.0),
                 egui::Color32::from_rgb(170, 178, 190),
             );

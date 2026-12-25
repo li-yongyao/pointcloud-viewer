@@ -3,6 +3,18 @@
 
 use glam::{Mat4, Vec3};
 
+/// Standard view directions (Z-up world). Switching keeps the current
+/// target and distance, only the direction changes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewPreset {
+    /// Looking down -Z at the XY plane (+X right, +Y up on screen).
+    Top,
+    /// Looking along +Y from the front (-Y side), Z up.
+    Front,
+    /// Looking along -X from the +X side, Z up.
+    Side,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct OrbitCamera {
     pub target: Vec3,
@@ -34,6 +46,26 @@ impl OrbitCamera {
         self.scene_radius = radius.max(0.01);
         // Fit sphere in a 60-degree vertical FOV with a little margin.
         self.distance = self.scene_radius / (30f32.to_radians().tan()) * 1.05;
+    }
+
+    /// Jump to a standard view direction, keeping target/distance.
+    /// Top view stops just short of the pole (pitch clamp) so the
+    /// Z-up look-at stays well-defined and the image does not flip.
+    pub fn set_view(&mut self, preset: ViewPreset) {
+        match preset {
+            ViewPreset::Top => {
+                self.yaw = -std::f32::consts::FRAC_PI_2;
+                self.pitch = 1.53;
+            }
+            ViewPreset::Front => {
+                self.yaw = -std::f32::consts::FRAC_PI_2;
+                self.pitch = 0.0;
+            }
+            ViewPreset::Side => {
+                self.yaw = 0.0;
+                self.pitch = 0.0;
+            }
+        }
     }
 
     pub fn eye(&self) -> Vec3 {
@@ -172,6 +204,38 @@ mod tests {
         cam.pitch = 10.0;
         cam.rotate(0.0, 0.0);
         assert!(cam.pitch <= 1.53);
+    }
+
+    #[test]
+    fn view_presets_keep_target_and_distance() {
+        let mut cam = OrbitCamera::default();
+        cam.frame([10.0, 20.0, 5.0], 30.0);
+        let (target, distance) = (cam.target, cam.distance);
+        // Top: eye almost directly above the target.
+        cam.set_view(ViewPreset::Top);
+        let e = cam.eye();
+        assert!(e.z > target.z + distance * 0.99, "eye={e}");
+        assert!((e.x - target.x).abs() < distance * 0.05);
+        // +Y point projects above center, +X right of center.
+        let (cx, cy, _) = cam.project(target.to_array(), (0.0, 0.0), (800.0, 600.0)).unwrap();
+        let (yx, yy, _) = cam
+            .project((target + Vec3::Y * 5.0).to_array(), (0.0, 0.0), (800.0, 600.0))
+            .unwrap();
+        let (xx, _, _) = cam
+            .project((target + Vec3::X * 5.0).to_array(), (0.0, 0.0), (800.0, 600.0))
+            .unwrap();
+        assert!(yy < cy && (yx - cx).abs() < 1.0, "y proj=({yx},{yy}) center=({cx},{cy})");
+        assert!(xx > cx);
+        // Front: eye on -Y at target height.
+        cam.set_view(ViewPreset::Front);
+        let e = cam.eye();
+        assert!(e.y < target.y - distance * 0.99 && (e.z - target.z).abs() < 0.01);
+        // Side: eye on +X at target height.
+        cam.set_view(ViewPreset::Side);
+        let e = cam.eye();
+        assert!(e.x > target.x + distance * 0.99 && (e.z - target.z).abs() < 0.01);
+        assert_eq!(cam.target, target);
+        assert_eq!(cam.distance, distance);
     }
 
     #[test]
