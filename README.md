@@ -18,6 +18,8 @@ Rust + egui + wgpu 写的轻量点云预览工具，类似 CloudCompare 的基�
 - **Windows**：`pointcloud-viewer-windows-x86_64.exe`，双击运行。把 .pcd/.ply/.xyz 的默认打开方式设为它之后，双击点云文件直接打开，文件图标也是应用图标（图标已嵌入 exe）。
 - **Linux**：`pointcloud-viewer-linux-x86_64`，`chmod +x` 后运行。
 
+> Windows 首次运行可能弹出 SmartScreen「Windows 已保护你的电脑」：这是未签名 exe 的常规提示，点「更多信息」→「仍要运行」即可。源码公开在本仓库，exe 由 GitHub Actions 从源码自动编译。
+
 ## 功能
 
 - **多文件重叠显示**：一次拖入多个文件、多次拖入追加；命令行可传多个路径。侧栏文件列表勾选控制每个文件显示/隐藏，多个同时勾选即重叠显示；✕ 移除单个文件，「清空全部」清空。不带参数启动是空场景，`--demo` 才加载内置演示点云（侧栏也有「添加演示点云」按钮）
